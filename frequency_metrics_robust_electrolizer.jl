@@ -1,10 +1,12 @@
 # Frequency metrics of the robust model, used by plotfunction_robust! and printparameters_robust!.
 # Include this file before the two functions:  include("frequency_metrics_robust_electrolizer.jl")
 # Version for the model with the electrolyzer status as a second-stage decision (ze_ss, zesu_ss, zestb_ss):
-# the actual operation, reserve limits and start-up costs of the electrolyzers use the status of each wind scenario.
+# the actual operation, reserve limits and start-up costs of the electrolyzers use the status of each realization.
+# Second-stage index w = joint wind-solar realization (m.ext[:sets][:Scenarios], e.g. "Low_wind_High_solar");
+# wind_of[w] / solar_of[w] give its wind and solar part, used to read the capacity factors of that realization.
 
 function compute_frequency_metrics(m::Model)
-    # For every area, event type, hour t, contingency k and wind scenario w, computes:
+    # For every area, event type, hour t, contingency k and wind-solar realization w, computes:
     #   RoCoF  = f * P_loss / (2 H)                                                  [Hz/s]
     #   Nadir  Δf = f / (4 H) * ( (P_loss - R_fast)^2 / sum(R_g / T_g) + sum(R_fast * T_fast) )   [Hz]
     # which is the nadir constraint of the model (rotated cone) solved for Δf at equality.
@@ -15,7 +17,7 @@ function compute_frequency_metrics(m::Model)
     par  = m.ext[:parameters]
     baseMVA = par[:baseMVA]
     T = sets[:t]
-    W = sets[:Wind_scenarios]
+    W = sets[:Scenarios]
 
     G  = Dict(1 => sets[:G1],  2 => sets[:G2])
     S  = Dict(1 => sets[:S1],  2 => sets[:S2])
@@ -140,7 +142,7 @@ end
 # =====================================================================
 # SYSTEM RESULTS (used by sections 9-16 of plotfunction_robust! and printparameters_robust!)
 # =====================================================================
-# Stage labels: "Day-ahead" = first stage; the wind scenario names (e.g. "High_wind", "Low_wind") = second stage.
+# Stage labels: "Day-ahead" = first stage; the realization names (e.g. "High_wind_Low_solar") = second stage.
 # Power in MW, energy in MWh, hydrogen in kg (flows per hour), inertia in MW·s.
 
 function compute_system_results(m::Model)
@@ -150,7 +152,7 @@ function compute_system_results(m::Model)
     baseMVA = par[:baseMVA]
     baseKG  = par[:baseKG]
     T = sets[:t]
-    W = sets[:Wind_scenarios]
+    W = sets[:Scenarios]
     DA = "Day-ahead"
     stages = vcat([DA], W)
 
@@ -171,6 +173,9 @@ function compute_system_results(m::Model)
     cf_solar        = par[:capacity_factor_solar]
     cf_wind         = par[:capacity_factor_wind]
     cf_wind_w       = par[:capacity_factor_wind_w]
+    cf_solar_w      = par[:capacity_factor_solar_w]
+    wind_of         = par[:wind_of]
+    solar_of        = par[:solar_of]
     solar_roof_pmax = par[:solar_roof_pmax]
     Epmin           = par[:Epmin]
     Epmax           = par[:Epmax]
@@ -195,7 +200,7 @@ function compute_system_results(m::Model)
     hbu_fs, hbu_ss = KG(:hfgconsum_fs), KG(:hfgconsum_ss)
     hse_fs, hse_ss = KG(:hfginyect_fs), KG(:hfginyect_ss)
     hss_fs, hss_ss = KG(:hss_fs), KG(:hss_ss)
-    # electrolyzer status: first stage = day-ahead plan, second stage = actual status of each wind scenario
+    # electrolyzer status: first stage = day-ahead plan, second stage = actual status of each realization
     ze_fs_v,  ze_ss_v  = JuMP.value.(vars[:ze_fs]),    JuMP.value.(vars[:ze_ss])
     stb_fs_v, stb_ss_v = JuMP.value.(vars[:zestb_fs]), JuMP.value.(vars[:zestb_ss])
     su_fs_v,  su_ss_v  = JuMP.value.(vars[:zesu_fs]),  JuMP.value.(vars[:zesu_ss])
@@ -219,11 +224,13 @@ function compute_system_results(m::Model)
 
         D[:load_shed] = Dict(k => at(ls_fs[a], ls_ss[a], (), k...) for k in keys_ts)
 
-        wind_cf(t, s) = s == DA ? cf_wind[an][t] : cf_wind_w[an][t][s]
+        # capacity factors of stage s: forecast in the day-ahead schedule, wind / solar part of realization s in the second stage
+        wind_cf(t, s)  = s == DA ? cf_wind[an][t]  : cf_wind_w[an][t][wind_of[s]]
+        solar_cf(t, s) = s == DA ? cf_solar[an][t] : cf_solar_w[an][t][solar_of[s]]
         D[:wind_avail]  = Dict((t, s) => total(wind_cf(t, s) * pmax[g] * baseMVA for g in G_wind[a]) for (t, s) in keys_ts)
         D[:wind_prod]   = Dict((t, s) => total(at(pg_fs, pg_ss, (g,), t, s) for g in G_wind[a]) for (t, s) in keys_ts)
         D[:wind_curt]   = Dict(k => max(0.0, D[:wind_avail][k] - D[:wind_prod][k]) for k in keys_ts)
-        D[:solar_avail] = Dict((t, s) => total(cf_solar[an][t] * pmax[g] * baseMVA for g in G_solar[a]) for (t, s) in keys_ts)
+        D[:solar_avail] = Dict((t, s) => total(solar_cf(t, s) * pmax[g] * baseMVA for g in G_solar[a]) for (t, s) in keys_ts)
         D[:solar_prod]  = Dict((t, s) => total(at(pg_fs, pg_ss, (g,), t, s) for g in G_solar[a]) for (t, s) in keys_ts)
         D[:solar_curt]  = Dict(k => max(0.0, D[:solar_avail][k] - D[:solar_prod][k]) for k in keys_ts)
 
@@ -233,14 +240,15 @@ function compute_system_results(m::Model)
         D[:inertia] = Dict(t => total(zg_fs[g, t] * ic[g] * pmax[g] for g in G[a]) * baseMVA for t in T)
 
         D[:demand_base] = Dict(t => demand[string(a)][t] * baseMVA for t in T)
-        D[:rooftop]     = Dict(t => solar_roof_pmax[string(a)] * cf_solar[an][t] * baseMVA for t in T)
+        D[:rooftop]     = Dict(t => solar_roof_pmax[string(a)] * cf_solar[an][t] * baseMVA for t in T)                 # forecast (day-ahead)
+        D[:rooftop_ts]  = Dict((t, s) => solar_roof_pmax[string(a)] * solar_cf(t, s) * baseMVA for (t, s) in keys_ts)   # rooftop solar of each stage
         D[:elec_cons]   = Dict((t, s) => total(at(pe_fs, pe_ss, (e,), t, s) + at(pec_fs, pec_ss, (e,), t, s) for e in E[a])
                                for (t, s) in keys_ts)
         D[:batt_charge]    = Dict((t, s) => total(at(psc_fs, psc_ss, (b,), t, s) for b in S[a]) for (t, s) in keys_ts)
         D[:batt_discharge] = Dict((t, s) => total(at(psd_fs, psd_ss, (b,), t, s) for b in S[a]) for (t, s) in keys_ts)
         D[:pump_charge]    = Dict((t, s) => total(at(pcp_fs, pcp_ss, (g,), t, s) for g in G_pump[a]) for (t, s) in keys_ts)
         # Net demand = demand - rooftop solar + electrolyzer consumption (incl. compressors) + battery charging
-        D[:net_demand] = Dict((t, s) => D[:demand_base][t] - D[:rooftop][t] + D[:elec_cons][(t, s)] + D[:batt_charge][(t, s)]
+        D[:net_demand] = Dict((t, s) => D[:demand_base][t] - D[:rooftop_ts][(t, s)] + D[:elec_cons][(t, s)] + D[:batt_charge][(t, s)]
                               for (t, s) in keys_ts)
         areas[a] = D
     end
@@ -289,11 +297,11 @@ end
 # =====================================================================
 # RESERVE GAPS IN THE WIND-FARM CONTINGENCY (used by section 17 of the plot and print functions)
 # =====================================================================
-# For each area and each wind farm k that is a contingency (k in fallos_g ∩ G_wind), hour t and wind scenario w:
+# For each area and each wind farm k that is a contingency (k in fallos_g ∩ G_wind), hour t and wind-solar realization w:
 #   deployed : reserve each technology delivers when wind farm k trips                    (rg/rs/re/rhvdc_lg_ss)
 #   unused   : procured reserve that is NOT used in that contingency          (margin A = procured - deployed)
 #   extra    : reserve that could still be procured on top of the procured one (margin B = maximum - procured)
-# Maximum reserve per technology at the operating point of scenario w:
+# Maximum reserve per technology at the operating point of realization w:
 #   gas/other generators: min(MaxFreqDev·zg, ramp during delivery upramp·G_dt/3600, pmax·zg - pg)
 #   batteries: Spmax + psc - psd;   electrolyzers: pe - Epmin·ze - 0.05·Epmax·zestb (status of scenario w)
 #   HVDC: converter headroom above the actual flow (no procured reserve: everything is "extra"). Note that the HVDC
@@ -303,7 +311,7 @@ end
 function compute_reserve_gaps(m::Model)
     sets = m.ext[:sets]; par = m.ext[:parameters]; vars = m.ext[:variables]
     baseMVA = par[:baseMVA]
-    T = sets[:t]; W = sets[:Wind_scenarios]
+    T = sets[:t]; W = sets[:Scenarios]
     area_name = Dict(1 => "Nordic", 2 => "GB")
     G  = Dict(1 => sets[:G1],  2 => sets[:G2]);  S  = Dict(1 => sets[:S1],  2 => sets[:S2])
     E  = Dict(1 => sets[:E1],  2 => sets[:E2]);  CV = Dict(1 => sets[:CV1], 2 => sets[:CV2])
@@ -313,7 +321,7 @@ function compute_reserve_gaps(m::Model)
     pmax = par[:pmax]; upramp = par[:upramp]; G_dt = par[:G_dt]; MaxFreqDev = par[:MaxFreqDev]
     Spmax = par[:Spmax]; Epmax = par[:Epmax]; Epmin = par[:Epmin]
     conv_p_ac_max = par[:convdc][:p_ac_max]; conv_p_dc_max = par[:convdc][:p_dc_max]
-    cf_wind_w = par[:capacity_factor_wind_w]
+    cf_wind_w = par[:capacity_factor_wind_w]; wind_of = par[:wind_of]
 
     val(name) = JuMP.value.(vars[name])          # per unit
     total(itr) = sum(itr; init = 0.0)
@@ -352,7 +360,7 @@ function compute_reserve_gaps(m::Model)
                                           extra    = max(0.0, maximum_[tech] - max(procured[tech], deployed[tech])) * baseMVA)
                                  for tech in techs)
                 data[(t, w)] = (wind_prod  = pg[k, t, w] * baseMVA,
-                                wind_avail = cf_wind_w[area_name[a]][t][w] * pmax[k] * baseMVA,
+                                wind_avail = cf_wind_w[area_name[a]][t][wind_of[w]] * pmax[k] * baseMVA,
                                 tech = tech_vals)
             end
             push!(list, (k = k, data = data))
@@ -363,12 +371,12 @@ function compute_reserve_gaps(m::Model)
 end
 
 # =====================================================================
-# DEPLOYED VS PROCURED RESERVE FOR THE THREE IMBALANCES OF ONE AREA AND ONE WIND SCENARIO (section 18)
+# DEPLOYED VS PROCURED RESERVE FOR THE THREE IMBALANCES OF ONE AREA AND ONE WIND-SOLAR REALIZATION (section 18)
 # =====================================================================
 # The three imbalances are: generator loss, converter loss and HVDC reserve-provision imbalance (the larger of the
 # generator-triggered and converter-triggered versions). For each one, the largest contingency k (largest power loss)
 # is taken, as in section 8. Procured reserve is the first-stage r_proc of the area. HVDC has no procured reserve:
-# in its place, r_hvdc gives the MAXIMUM HVDC reserve the link could deliver into the area in scenario w, i.e. the
+# in its place, r_hvdc gives the MAXIMUM HVDC reserve the link could deliver into the area in realization w, i.e. the
 # headroom of the area's converters above their actual flow, min(p_ac_max - p_ac, 2·p_dc_max).
 # fm = compute_frequency_metrics(m). All values in MW.
 
@@ -412,17 +420,17 @@ function deployed_vs_procured(m::Model, fm, a::Int, w)
 end
 
 # =====================================================================
-# COST BREAKDOWN OF THE OBJECTIVE FOR EACH WIND REALIZATION (section 19 of printparameters_robust!)
+# COST BREAKDOWN OF THE OBJECTIVE FOR EACH WIND-SOLAR REALIZATION (section 19 of printparameters_robust!)
 # =====================================================================
 # Total cost of realization w = first-stage cost C_I (the same for every w) + second-stage cost C_II,w.
 # The objective of the model is C_I + sigma = C_I + max_w C_II,w (plus any tie-breaking terms you may have added).
-# Electrolyzer start-ups: only the real start-ups of each wind scenario are paid (zesu_ss, second stage); the day-ahead
+# Electrolyzer start-ups: only the real start-ups of each realization are paid (zesu_ss, second stage); the day-ahead
 # start-ups (zesu_fs) have no cost in the objective.
 # The multipliers and VOLL must be the same as in the model (defaults = values of build_ac_opf_acdc_frequency_robust).
 
 function compute_cost_breakdown(m::Model; α = 1.1, β = 0.9, α_H = 1.1, β_H = 0.9, VOLL = 10000)
     sets = m.ext[:sets]; par = m.ext[:parameters]; vars = m.ext[:variables]
-    G = sets[:G]; E = sets[:E]; T = sets[:t]; W = sets[:Wind_scenarios]
+    G = sets[:G]; E = sets[:E]; T = sets[:t]; W = sets[:Scenarios]
     G1, G2, S1, S2, E1, E2 = sets[:G1], sets[:G2], sets[:S1], sets[:S2], sets[:E1], sets[:E2]
     baseMVA = par[:baseMVA]; baseKG = par[:baseKG]
     gen_cost = par[:gen_cost]; start_up_cost = par[:startup_cost]; Estartupcost = par[:Estartupcost]
@@ -503,10 +511,10 @@ end
 # RESERVE DEPLOYED IN EVERY CONTINGENCY LEAF VS ITS CEILING (section 21-22 of plotfunction_robust!, 20 of printparameters_robust!)
 # =====================================================================
 # For every reserve provider u of an area (generator, battery, electrolyzer, HVDC converter) and every hour t, the reserve
-# u deploys in every leaf (event type, contingency k, wind scenario w) of that area is compared with its ceiling:
+# u deploys in every leaf (event type, contingency k, wind-solar realization w) of that area is compared with its ceiling:
 #   generators, batteries, electrolyzers: ceiling = procured reserve r_proc (first stage, the same in every leaf),
 #                                         because the model imposes r_proc >= deployed reserve in every leaf;
-#   HVDC converters (reserve is not procured): ceiling = converter headroom in that leaf's scenario w,
+#   HVDC converters (reserve is not procured): ceiling = converter headroom in that leaf's realization w,
 #                                         min(p_ac_max - p_ac[t,w], 2·p_dc_max).
 # The leaf whose deployment is closest to the ceiling is the one that sizes the procured reserve of that provider.
 # proc_cap is the largest reserve that could have been procured (data limit / headroom, minimum over the scenarios):
@@ -520,7 +528,7 @@ end
 function compute_leaf_reserves(m::Model; tol_MW = 0.01)
     sets = m.ext[:sets]; par = m.ext[:parameters]; vars = m.ext[:variables]
     baseMVA = par[:baseMVA]
-    T = sets[:t]; W = sets[:Wind_scenarios]
+    T = sets[:t]; W = sets[:Scenarios]
     G  = Dict(1 => sets[:G1],  2 => sets[:G2]);  S  = Dict(1 => sets[:S1],  2 => sets[:S2])
     E  = Dict(1 => sets[:E1],  2 => sets[:E2]);  CV = Dict(1 => sets[:CV1], 2 => sets[:CV2])
     fallos_g = Dict(1 => sets[:fallos_g1], 2 => sets[:fallos_g2])
@@ -535,7 +543,11 @@ function compute_leaf_reserves(m::Model; tol_MW = 0.01)
     v(name) = JuMP.value.(vars[name])                 # per unit
     pg = v(:pg_ss); zg = v(:zg_fs); psc = v(:psc_ss); psd = v(:psd_ss)
     pe = v(:pe_ss); ze = v(:ze_ss); zestb = v(:zestb_ss); conv = v(:conv_p_ac_ss)    # second-stage electrolyzer status
-    wshort(w) = first(split(string(w), "_"))           # "High_wind" -> "High"
+    # short realization label for the leaf names: "High_wind_Low_solar" -> "HW/LS" (falls back to the first word)
+    function wshort(w)
+        p = split(string(w), "_")
+        length(p) == 4 ? string(uppercase(p[1][1]), "W/", uppercase(p[3][1]), "S") : string(p[1])
+    end
     sortk(K) = sort(collect(K), by = k -> (n = tryparse(Int, string(k)); n === nothing ? typemax(Int) : n))
 
     result = Dict{Int,Vector{Any}}()
@@ -574,7 +586,7 @@ function compute_leaf_reserves(m::Model; tol_MW = 0.01)
             push!(units, (tech = tech, unit = u, leaves = leaves_all, deployed = dep, ceiling = ceil_,
                           procured = [proc[u, t] * baseMVA for t in T], proc_cap = [capf(t) * baseMVA for t in T]))
         end
-        # HVDC converters: ceiling = converter headroom in the leaf's wind scenario
+        # HVDC converters: ceiling = converter headroom in the leaf's wind-solar realization
         for cv in sortk(CV[a])
             vals = Dict(l.tag => v(Symbol("rhvdc_$(l.tag)_ss")) for l in leaves_hvdc)
             dep  = [vals[l.tag][cv, t, l.k, l.w] * baseMVA for t in T, l in leaves_hvdc]

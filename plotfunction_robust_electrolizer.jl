@@ -1,12 +1,13 @@
 function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = :all, focus_scenario = :all,
-                              suffix::String = "_electrolizer")
+                              suffix::String = "_electrolizer", results_dir::String = "Results")
     # Plots for the robust model with the electrolyzer status as a second-stage decision (ze_ss, zesu_ss, zestb_ss).
     # Every figure file name ends with `suffix` (default "_electrolizer"), e.g. load_shedding_electrolizer.png.
-    #   1. Power of each generator: day-ahead schedule (first stage) and actual output in each wind scenario (second stage)
+    # Figures are saved in the folder `results_dir` (default "Results"), created if it does not exist.
+    #   1. Power of each generator: day-ahead schedule (first stage) and actual output in each wind-solar realization (second stage)
     #   2. Procured reserve of each generator (first stage)
     #   3. Total procured reserve per area by resource type (generators, batteries, electrolyzers)
     #   4. Power loss per event type and area: generator loss, converter loss and the imbalance created
-    #      by HVDC reserve provision (worst contingency k, one bar per wind scenario)
+    #      by HVDC reserve provision (worst contingency k, one bar per realization)
     #   5. HVDC reserve delivered to each area (worst contingency k, summed over the converters of the area)
     #   6. HVDC power flow: DC branch flow and converter AC power, day-ahead schedule and actual operation
     #   7. RoCoF and frequency nadir deviation of the worst contingency k of each event type, with the limits
@@ -15,7 +16,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     #  10. Renewable curtailment (wind and solar) per area
     #  11. Total generation by technology per area
     #  12. Total procured inertia per area
-    #  13. HVDC flow with the HVDC reserve on top, per converter and wind scenario
+    #  13. HVDC flow with the HVDC reserve on top, per converter and realization
     #  14. System demand: base demand, demand minus rooftop solar, and net demand
     #      (minus rooftop solar + electrolyzer consumption + battery charging)
     #  15. Battery power and stored energy
@@ -23,12 +24,12 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     #  17. Reserve gaps in the wind-farm contingency: reserve deployed, procured but unused, and still procurable,
     #      by technology, together with the wind production and the wind available (extra figures)
     #  18. Deployed vs procured reserve (+ maximum HVDC reserve) for the three imbalances (generator loss, converter
-    #      loss, HVDC reserve-provision imbalance), one figure per area and wind scenario
+    #      loss, HVDC reserve-provision imbalance), one figure per area and realization
     #      (focus_area = :all for both areas, or 1 / 2; focus_scenario = :all for every scenario, or the name of one)
-    #  20. Electrolyzers: power consumed and procured reserve, in both areas (minimum consumption of each wind scenario)
+    #  20. Electrolyzers: power consumed and procured reserve, in both areas (minimum consumption of each realization)
     #  21. Reserve deployed in every contingency leaf relative to its ceiling (heatmap per provider and area)
     #  22. Reserve deployed in every leaf, ceiling and leaf closest to the ceiling, per provider and area
-    #  23. Electrolyzer status (on / standby / off): day-ahead plan and actual status in each wind scenario
+    #  23. Electrolyzer status (on / standby / off): day-ahead plan and actual status in each realization
     # Requires frequency_metrics_robust.jl to be included.
     # Requires Makie (CairoMakie or GLMakie) to be loaded. Returns a Dict with all figures.
 
@@ -43,7 +44,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     E1 = m.ext[:sets][:E1]
     E2 = m.ext[:sets][:E2]
     T  = m.ext[:sets][:t]
-    W  = m.ext[:sets][:Wind_scenarios]
+    W  = m.ext[:sets][:Scenarios]          # joint wind-solar realizations (second stage), e.g. "Low_wind_High_solar"
 
     G_solar = m.ext[:sets][:G_solar]
     G_wind  = m.ext[:sets][:G_wind]
@@ -115,11 +116,13 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     worst_loss(pl, K, t, w)       = isempty(K) ? 0.0 : maximum(pl[t, k, w] for k in K)
     worst_hvdc(r, CVs, K, t, w)   = isempty(K) ? 0.0 : maximum(sum((r[cv, t, k, w] for cv in CVs); init = 0.0) for k in K)
 
-    colors  = [:dodgerblue, :darkorange, :seagreen, :purple, :firebrick]   # 1-2: wind scenarios, 3: generator reserve
+    colors  = [:dodgerblue, :darkorange, :mediumorchid, :goldenrod, :firebrick]   # 1-4: wind-solar realizations
+    gen_res_color = :seagreen                                                      # procured reserve of generators (section 2)
     figures = Dict{String,Any}()
-    outname(f) = replace(f, r"\.png$" => suffix * ".png")      # adds the suffix to every figure file name
+    save_figures && mkpath(results_dir)                         # folder for the figures (created if missing)
+    outname(f) = joinpath(results_dir, replace(f, r"\.png$" => suffix * ".png"))   # folder + file name with the suffix
 
-    # Grouped bars (side by side, so the wind scenarios do not overlap): series = one vector per wind scenario
+    # Grouped bars (side by side, so the realizations do not overlap): series = one vector per realization
     function grouped_bars!(ax, series)
         n   = length(series)
         grp = repeat(1:n, inner = NT)
@@ -138,9 +141,9 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
                                                 marker = :rect, markersize = 17, markercolor = :transparent,
                                                 strokecolor = :black, strokewidth = 1.5)
 
-    # Actual value per wind scenario, drawn in layers so that coinciding scenarios remain visible:
-    #   first scenario (High_wind): thick semi-transparent line + large hollow circles (underneath)
-    #   other scenarios (Low_wind): thin line + small crosses (on top)
+    # Actual value per realization, drawn in layers so that coinciding realizations remain visible:
+    #   first realization: thick semi-transparent line + large hollow circles (underneath)
+    #   other realizations: thin line + small crosses (on top)
     # Where they coincide, the cross sits inside the circle and the thin line runs inside the thick one.
     # Together with the schedule squares this gives nested markers: cross ⊂ circle ⊂ square.
     actual_line_style(j) = j == 1 ?
@@ -157,7 +160,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
         end
     end
 
-    # Legend entries: day-ahead schedule + actual value per wind scenario
+    # Legend entries: day-ahead schedule + actual value per realization
     function schedule_legend_entries(actual_label)
         elems  = Any[[LineElement(color = (:black, 0.18), linewidth = 12),
                       LineElement(color = :black, linestyle = :dash, linewidth = 1.2),
@@ -176,7 +179,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     # 1. POWER OF EACH GENERATOR
     # ============================================================
     # One panel per generator: grey band + hollow squares = day-ahead schedule, coloured = actual output per
-    # wind scenario, dotted grey = available capacity (pmax if the unit is committed, 0 otherwise).
+    # realization, dotted grey = available capacity (pmax if the unit is committed, 0 otherwise).
 
     for a in (1, 2)
         gens = sortkeys(areas[a].G)
@@ -194,7 +197,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
             schedule_vals = [pg_fs[g, t] for t in T]
             lines!(ax, x, [pmax[g] * baseMVA * zg_fs[g, t] for t in T], color = :gray, linestyle = :dot)
             schedule_band!(ax, schedule_vals)                                 # underneath
-            actual_lines!(ax, [[pg_ss[g, t, w] for t in T] for w in W])        # High_wind thick, Low_wind thin on top
+            actual_lines!(ax, [[pg_ss[g, t, w] for t in T] for w in W])        # first realization thick, the others thin on top
             schedule_markers!(ax, schedule_vals)                              # on top
             xlims!(ax, 0.5, NT + 0.5)
         end
@@ -225,7 +228,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
             r, c = fldmod1(i, nc)
             ax = Axis(fig[r, c], title = "Generator $g ($(get(technology, g, "other")))",
                       xlabel = "Time (hours)", ylabel = "Procured reserve (MW)")
-            barplot!(ax, x, [r_proc_g[a][g, t] for t in T], color = colors[3])
+            barplot!(ax, x, [r_proc_g[a][g, t] for t in T], color = gen_res_color)
             xlims!(ax, 0.5, NT + 0.5)
             ylims!(ax, low = 0)
         end
@@ -266,7 +269,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     # 4. POWER LOSS PER EVENT TYPE
     # ============================================================
     # One figure per area, one panel per event type. Each bar is the largest loss over the
-    # contingencies k of that type; bars of the two wind scenarios are placed side by side.
+    # contingencies k of that type; bars of the realizations are placed side by side.
 
     for a in (1, 2)
         fig = Figure(size = (1150, 800))
@@ -310,7 +313,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     # ============================================================
     # Row 1: flow on each DC branch (from-to direction). Row 2: AC power of each converter
     # (positive = injection into its AC area, negative = absorption). Grey band + hollow squares =
-    # day-ahead schedule, coloured = actual flow per wind scenario, dotted grey = rating (±).
+    # day-ahead schedule, coloured = actual flow per realization, dotted grey = rating (±).
 
     BD_dc_fr      = m.ext[:sets][:BD_dc_fr]
     brdc_rate_a   = m.ext[:parameters][:branchdc][:rate_a]
@@ -330,7 +333,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
         hlines!(ax, [limit, -limit], color = :gray, linestyle = :dot)
         hlines!(ax, [0.0], color = :black, linewidth = 0.5)
         schedule_band!(ax, fs_vals)                               # underneath
-        actual_lines!(ax, ss_vals)                                # High_wind thick, Low_wind thin on top
+        actual_lines!(ax, ss_vals)                                # first realization thick, the others thin on top
         schedule_markers!(ax, fs_vals)                            # on top
         xlims!(ax, 0.5, NT + 0.5)
         return ax
@@ -367,7 +370,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     # 7. RoCoF AND FREQUENCY NADIR (worst contingency of each event type)
     # ============================================================
     # Rows = areas, columns = event types. Each bar is the largest value over the contingencies k of
-    # that type (bars of the two wind scenarios side by side); red dashed line = limit of the model.
+    # that type (bars of the realizations side by side); red dashed line = limit of the model.
 
     fm = compute_frequency_metrics(m)
     for (metric, lim, ylabel, fname, ttl) in [
@@ -375,12 +378,12 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
             (:deltaf, fm.deltaf_lim, "Δf nadir (Hz)", "nadir_worst_contingency.png", "Frequency nadir deviation of the worst contingency of each event type")]
         nev = length(fm.results[1])
         fig = Figure(size = (420 * nev, 800))
-        # title + note: the worst k is chosen separately for each metric, hour and wind scenario
+        # title + note: the worst k is chosen separately for each metric, hour and realization
         other_metric = metric == :rocof ? "the worst Δf nadir" : "the worst RoCoF"
         ttl_gl = fig[0, 1:nev] = GridLayout()
         Label(ttl_gl[1, 1], ttl, fontsize = 18, font = :bold, tellwidth = false)
         Label(ttl_gl[2, 1], "Worst k = largest value of this metric over the contingencies k, chosen separately for every hour and " *
-              "wind scenario. It may be a different contingency from the one with $other_metric or with the largest power loss " *
+              "realization. It may be a different contingency from the one with $other_metric or with the largest power loss " *
               "(largest_contingency_reserve_area*.png).", fontsize = 13, tellwidth = false, word_wrap = true)
         for a in (1, 2), (i, ev) in enumerate(fm.results[a])
             ax = Axis(fig[a, i], title = "$(areas[a].name)\n" * replace(ev.title, " (" => "\n("),
@@ -403,7 +406,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     # ============================================================
     # 8. LARGEST CONTINGENCY OF EACH EVENT TYPE AND THE RESERVE THAT FACES IT
     # ============================================================
-    # One figure per area: rows = event types, columns = wind scenarios.
+    # One figure per area: rows = event types, columns = realizations.
     # Black line with diamonds = power lost in the largest contingency k of that type (largest loss over k);
     # stacked bars = reserve deployed for that same k, by resource (generators, batteries, electrolyzers, HVDC).
 
@@ -418,7 +421,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
         Label(ttl_gl[1, 1], "Largest contingency per event type and reserve deployed to face it, $(areas[a].name)",
               fontsize = 18, font = :bold, tellwidth = false)
         Label(ttl_gl[2, 1], "Largest contingency = contingency k with the largest power loss, chosen separately for every hour and " *
-              "wind scenario. It is not necessarily the k with the worst RoCoF or the worst Δf nadir " *
+              "realization. It is not necessarily the k with the worst RoCoF or the worst Δf nadir " *
               "(rocof_worst_contingency.png, nadir_worst_contingency.png).", fontsize = 13, tellwidth = false, word_wrap = true)
 
         for (i, ev) in enumerate(evs), (j, w) in enumerate(W)
@@ -450,7 +453,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     DA = sr.DA
 
     # Draws one quantity in the usual style: day-ahead schedule (grey band + hollow squares) and the actual
-    # value per wind scenario. d is a Dict((t, stage) => value).
+    # value per realization. d is a Dict((t, stage) => value).
     function stage_panel!(ax, d)
         fs_vals = [d[(t, DA)] for t in T]
         schedule_band!(ax, fs_vals)
@@ -529,7 +532,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     save_figures && save(outname("procured_inertia.png"), fig)
 
     # ---------------- 13. HVDC FLOW + HVDC RESERVE ----------------
-    # One panel per converter and wind scenario: line = actual AC power of the converter (+ = injection into
+    # One panel per converter and realization: line = actual AC power of the converter (+ = injection into
     # its area), shaded band = HVDC reserve that can be delivered through it on top of the flow (worst k),
     # dashed line = flow + reserve, dotted grey = rating (±).
     convs_sorted = vcat([cv for cv in sortkeys(CVa[1])], [cv for cv in sortkeys(CVa[2])])
@@ -554,7 +557,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
                [[LineElement(color = :black, linewidth = 2), MarkerElement(color = :black, marker = :circle, markersize = 7)],
                 PolyElement(color = (:purple, 0.3)), LineElement(color = :purple, linestyle = :dash),
                 LineElement(color = :gray, linestyle = :dot)],
-               ["Actual flow (colour = wind scenario)", "HVDC reserve (worst contingency)", "Flow + reserve", "Rating (±)"],
+               ["Actual flow (colour = realization)", "HVDC reserve (worst contingency)", "Flow + reserve", "Rating (±)"],
                orientation = :horizontal, framevisible = false, tellwidth = false)
         figures["hvdc_flow_reserve"] = fig
         save_figures && save(outname("hvdc_flow_and_reserve.png"), fig)
@@ -573,7 +576,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
             ax = Axis(fig[1, j], title = s == DA ? "Day-ahead schedule (first stage)" : "Actual, $s (second stage)",
                       xlabel = "Time (hours)", ylabel = "Power (MW)")
             lines!(ax, x, [D[:demand_base][t] for t in T], color = :black, linewidth = 2)
-            lines!(ax, x, [D[:demand_base][t] - D[:rooftop][t] for t in T], color = :goldenrod, linestyle = :dash, linewidth = 2)
+            lines!(ax, x, [D[:demand_base][t] - D[:rooftop_ts][(t, s)] for t in T], color = :goldenrod, linestyle = :dash, linewidth = 2)   # rooftop solar of stage s
             scatterlines!(ax, x, [D[:net_demand][(t, s)] for t in T], color = :firebrick, linewidth = 2, markersize = 6)
             xlims!(ax, 0.5, NT + 0.5)
             ylims!(ax, low = 0)
@@ -629,7 +632,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     end
 
     # ---------------- 17. RESERVE GAPS IN THE WIND-FARM CONTINGENCY ----------------
-    # One figure per area: rows = wind farms that are a contingency, columns = wind scenarios.
+    # One figure per area: rows = wind farms that are a contingency, columns = realizations.
     # Stacked bars (bottom to top): reserve deployed when the wind farm trips (solid), procured reserve not used
     # in that contingency (medium shade, margin A), reserve that could still be procured (light shade, margin B).
     # Black line with diamonds = wind production (= power lost if it trips); grey dashed line = wind available.
@@ -674,7 +677,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
     end
 
     # ---------------- 18. DEPLOYED VS PROCURED RESERVE, EACH AREA, EACH WIND SCENARIO ----------------
-    # One figure per area and wind scenario (both areas and all scenarios by default, or focus_area / focus_scenario).
+    # One figure per area and realization (both areas and all scenarios by default, or focus_area / focus_scenario).
     # One panel per imbalance. For every hour: left bar = reserve deployed in the largest contingency of that
     # imbalance, stacked by technology; right bar (light, black outline) = procured reserve of the area, stacked by
     # technology, with the MAXIMUM reserve the HVDC link could deliver on top (converter headroom; HVDC reserve is
@@ -731,7 +734,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
 
     # ---------------- 20. ELECTROLYZERS: POWER CONSUMED AND PROCURED RESERVE ----------------
     # One column per electrolyzer (both areas). Top: power consumed (day-ahead schedule = grey band + hollow
-    # squares, actual consumption per wind scenario), with the minimum consumption (dotted) and the procured reserve
+    # squares, actual consumption per realization), with the minimum consumption (dotted) and the procured reserve
     # shaded below the actual consumption of each scenario (the electrolyzer provides FCR by reducing its consumption).
     # Bottom: procured reserve (bars, first stage) and maximum reserve it could provide in each scenario
     # (actual consumption - minimum consumption of that scenario, lines).
@@ -783,7 +786,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
 
     # ---------------- 21-22. RESERVE DEPLOYED IN EVERY CONTINGENCY LEAF VS ITS CEILING ----------------
     # For every reserve provider (gas generator, battery, electrolyzer, HVDC converter) the reserve it deploys in every
-    # leaf (event type, contingency k, wind scenario w) is compared with its ceiling: the procured reserve r_proc for
+    # leaf (event type, contingency k, realization w) is compared with its ceiling: the procured reserve r_proc for
     # generators, batteries and electrolyzers (r_proc >= deployed in every leaf), the converter headroom of that leaf's
     # scenario for HVDC. The leaf that reaches the ceiling is the one that sizes the procured reserve of that provider.
     # Leaf labels: G = generator k trips, C = converter k trips, SG/SC = generator/converter k of the other area trips.
@@ -873,11 +876,11 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
 
     # ---------------- 23. ELECTROLYZER STATUS ----------------
     # One panel per electrolyzer: status in the day-ahead plan (grey band + hollow squares) and the actual status in each
-    # wind scenario (1 = on, 0.5 = standby, 0 = off). The title gives the number of start-ups of each stage.
+    # realization (1 = on, 0.5 = standby, 0 = off). The title gives the number of start-ups of each stage.
     if !isempty(elec_list)
         ne  = length(elec_list)
         fig = Figure(size = (720 * ne, 420))
-        Label(fig[0, 1:ne], "Electrolyzer status: day-ahead plan and actual status in each wind scenario", fontsize = 18,
+        Label(fig[0, 1:ne], "Electrolyzer status: day-ahead plan and actual status in each realization", fontsize = 18,
               font = :bold, tellwidth = false)
         for (j, (e, a)) in enumerate(elec_list)
             ee  = sr.electrolyzers[e]
@@ -892,7 +895,7 @@ function plotfunction_robust!(m::Model; save_figures::Bool = true, focus_area = 
         save_figures && save(outname("electrolyzers_status.png"), fig)
     end
 
-    save_figures && println("Figures saved (file names end with \"$suffix\"): generation_by_unit_area*.png, procured_reserve_by_generator_area*.png, ",
+    save_figures && println("Figures saved in ", abspath(results_dir), " (file names end with \"$suffix\"): generation_by_unit_area*.png, procured_reserve_by_generator_area*.png, ",
                             "procured_reserve_by_resource.png, power_loss_area*.png, hvdc_reserve.png, hvdc_flow.png, ",
                             "rocof_worst_contingency.png, nadir_worst_contingency.png, largest_contingency_reserve_area*.png, ",
                             "load_shedding.png, renewable_curtailment.png, generation_by_technology_area*.png, ",

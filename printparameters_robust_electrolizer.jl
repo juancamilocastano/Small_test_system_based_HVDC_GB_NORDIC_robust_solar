@@ -1,13 +1,17 @@
 function printparameters_robust!(m::Model; output_file::String = "generation_and_reserve_results_electrolizer.txt",
-                                 focus_area = :all, focus_scenario = :all)
+                                 focus_area = :all, focus_scenario = :all, results_dir::String = "Results",
+                                 figure_suffix::String = "_electrolizer")
     # Version for the model with the electrolyzer status as a second-stage decision (ze_ss, zesu_ss, zestb_ss).
-    # Writes to a text file the same results shown by plotfunction_robust!:
-    #   1. Power of each generator: day-ahead schedule (first stage), actual output in each wind scenario
+    # Writes to a text file the same results shown by plotfunction_robust!.
+    # The file is written in the folder `results_dir` (default "Results"), created if it does not exist.
+    # Every table starts with the title and file name of the figure of plotfunction_robust! that shows the same data
+    # (figure_suffix must match the suffix used by plotfunction_robust!, default "_electrolizer"):
+    #   1. Power of each generator: day-ahead schedule (first stage), actual output in each realization
     #      (second stage), available capacity (pmax x commitment) and procured reserve (first stage)
     #   2. Total procured reserve per area by resource type (generators, batteries, electrolyzers)
     #   3. Summary per generator: energy over the day and maximum procured reserve
     #   4. Power loss per event type and area: generator loss, converter loss and the imbalance created by
-    #      HVDC reserve provision, for every contingency k and wind scenario w (and the worst k per hour)
+    #      HVDC reserve provision, for every contingency k and realization w (and the worst k per hour)
     #   5. HVDC reserve delivered to each area, summed over the converters of the area, for every k and w
     #   6. HVDC power flow: DC branch flow and converter AC power, day-ahead schedule and actual operation
     #   7. RoCoF and frequency nadir deviation of the worst contingency k of each event type
@@ -20,14 +24,17 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
     #  14. System demand: base demand, rooftop solar, electrolyzer consumption, battery charging, net demand
     #  15. Battery power and stored energy
     #  16. Electrolyzer power, status (on / standby / off), start-ups, minimum consumption, hydrogen flows and storage
-    #      (day-ahead plan and actual value in each wind scenario)
+    #      (day-ahead plan and actual value in each realization)
+    #  16b. Electrolyzers: procured reserve of each electrolyzer and maximum reserve it could provide in each realization
+    #      (actual consumption - minimum consumption), as in figure 20 of plotfunction_robust!
     #  17. Reserve gaps in the wind-farm contingency: deployed, procured but unused, and still procurable reserve
     #  18. Deployed vs procured reserve (+ maximum HVDC reserve) for the three imbalances of each area
-    #      (focus_area = :all for both, or 1 / 2), for every wind scenario (focus_scenario = :all) or only one (its name)
-    #  19. Cost of the objective for each wind realization: first-stage and second-stage cost, and the cost of
+    #      (focus_area = :all for both, or 1 / 2), for every realization (focus_scenario = :all) or only one (its name)
+    #  19. Cost of the objective for each wind-solar realization: first-stage and second-stage cost, and the cost of
     #      generation, hydrogen, procured reserve and load shedding (also printed in the console)
     #  20. Reserve deployed in every contingency leaf vs its ceiling (procured reserve, or converter headroom for HVDC),
-    #      per provider: leaf closest to the ceiling in every hour, and the full table of every leaf
+    #      per provider: leaf closest to the ceiling in every hour, the full table of every leaf and the ratio
+    #      deployed / ceiling of every leaf (figures 21-22 of plotfunction_robust!)
     #  21. Solver results: status, objective, bound, gap and time of phase 1 (robust model, m.ext[:phase1]) and of the
     #      post-processing (Version 1 or Version 2 of expost_costs!, m.ext[:postprocess]), and the worst-case cost
     # Requires frequency_metrics_robust_electrolizer.jl to be included.
@@ -44,7 +51,13 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
     E1 = m.ext[:sets][:E1]
     E2 = m.ext[:sets][:E2]
     T  = m.ext[:sets][:t]
-    W  = m.ext[:sets][:Wind_scenarios]
+    W  = m.ext[:sets][:Scenarios]          # joint wind-solar realizations (second stage), e.g. "Low_wind_High_solar"
+
+    # Short label of a realization for table headers (keeps the columns aligned): "High_wind_Low_solar" -> "HW/LS"
+    function wl(w)
+        p = split(string(w), "_")
+        length(p) == 4 ? string(uppercase(p[1][1]), "W/", uppercase(p[3][1]), "S") : string(w)
+    end
 
     baseMVA = m.ext[:parameters][:baseMVA]
     pmax    = m.ext[:parameters][:pmax]
@@ -111,8 +124,8 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         (title = "HVDC reserve after a converter trip in $(areas[a].name)", r = val(Symbol("rhvdc_lc$(a)_ss")), K = fallos_c[a])
     ] for a in (1, 2))
 
-    # Writes one table: per hour, the worst value over k for each wind scenario (with the k that causes it),
-    # followed by the value of every contingency k in every wind scenario. f(t, k, w) returns the value.
+    # Writes one table: per hour, the worst value over k for each realization (with the k that causes it),
+    # followed by the value of every contingency k in every realization. f(t, k, w) returns the value.
     function write_event_table(io, title, K, f)
         println(io)
         println(io, title)
@@ -124,10 +137,10 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         header = txt("Hour"; width = 6)
         for w in W
-            header *= txt("Worst $w") * txt("k"; width = 6)
+            header *= txt("Worst $(wl(w))") * txt("k"; width = 6)
         end
         for k in Ks, w in W
-            header *= txt("k=$k $w")
+            header *= txt("k=$k $(wl(w))")
         end
         println(io, header)
         println(io, "-"^length(header))
@@ -150,7 +163,15 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
     # WRITE FILE
     # ============================================================
 
-    open(output_file, "w") do io
+    mkpath(results_dir)                                   # folder for the results (created if missing)
+    output_path = joinpath(results_dir, output_file)      # full path of the results file
+    # Line that links a table to its figure of plotfunction_robust! (title shown on the figure and file name)
+    figline(io, ttl, f) = println(io, "Figure: \"$ttl\"   (file: $(f)$(figure_suffix).png)")
+    open(output_path, "w") do io
+
+        # Legend of the short realization labels used in the table headers
+        println(io, "Second-stage realizations (short label = full name): " * join(["$(wl(w)) = $w" for w in W], ", "))
+        println(io)
 
         # --------------------------------------------------------
         # 1. POWER AND PROCURED RESERVE OF EACH GENERATOR
@@ -158,6 +179,8 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "GENERATION AND PROCURED RESERVE BY UNIT, $(areas[a].name)   [MW]")
+            figline(io, "Generation by unit, $(areas[a].name)", "generation_by_unit_area$(a)")
+            figline(io, "Procured reserve by generator (first stage), $(areas[a].name)", "procured_reserve_by_generator_area$(a)")
             println(io, "="^100)
 
             for g in sortkeys(areas[a].G)
@@ -167,7 +190,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
                 # Header
                 header = txt("Hour"; width = 6) * txt("Schedule (fs)")
                 for w in W
-                    header *= txt("Actual $w")
+                    header *= txt("Actual $(wl(w))")
                 end
                 header *= txt("Capacity") * txt("Proc. reserve")
                 println(io, header)
@@ -192,6 +215,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "TOTAL PROCURED RESERVE BY RESOURCE TYPE (first stage), $(areas[a].name)   [MW]")
+            figline(io, "Total procured reserve by resource type (first stage)", "procured_reserve_by_resource")
             println(io, "="^100)
 
             header = txt("Hour"; width = 6) * txt("Generators") * txt("Batteries") * txt("Electrolyzers") * txt("Total")
@@ -214,11 +238,12 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "SUMMARY BY UNIT, $(areas[a].name)   (energy in MWh over the day, reserve in MW)")
+            println(io, "Figure: none (summary table only)")
             println(io, "="^100)
 
             header = txt("Unit"; width = 6) * txt("Technology"; width = 18) * txt("Energy (fs)")
             for w in W
-                header *= txt("Energy $w")
+                header *= txt("Energy $(wl(w))")
             end
             header *= txt("Hours on") * txt("Max reserve")
             println(io, header)
@@ -242,6 +267,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "POWER LOSS PER EVENT TYPE, $(areas[a].name)   [MW]")
+            figline(io, "Power loss per event type (largest over contingencies k), $(areas[a].name)", "power_loss_area$(a)")
             println(io, "Worst = largest loss over the contingencies k of that type; the column k gives the element that causes it.")
             println(io, "="^100)
             for ev in events[a]
@@ -256,6 +282,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "HVDC RESERVE DELIVERED TO $(uppercase(areas[a].name)) (summed over its converters)   [MW]")
+            figline(io, "HVDC reserve delivered to each area (largest over contingencies k)", "hvdc_reserve")
             println(io, "It equals the reserve-provision imbalance of the other area for the same contingency k.")
             println(io, "="^100)
             for rv in rhvdc[a]
@@ -278,6 +305,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         println(io, "="^100)
         println(io, "HVDC POWER FLOW   [MW]")
+        figline(io, "HVDC power flow: day-ahead schedule and actual operation", "hvdc_flow")
         println(io, "DC branch: flow in the from-to direction. Converter: AC power, + = injection into its area, - = absorption.")
         println(io, "="^100)
 
@@ -286,7 +314,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
             println(io, "DC branch $d (DC bus $e -> DC bus $f), rating = ±$(round(brdc_rate_a[d] * baseMVA, digits = 2)) MW")
             header = txt("Hour"; width = 6) * txt("Schedule (fs)")
             for w in W
-                header *= txt("Actual $w")
+                header *= txt("Actual $(wl(w))")
             end
             println(io, header)
             println(io, "-"^length(header))
@@ -304,7 +332,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
             println(io, "Converter $cv, $(areas[a].name), rating = ±$(round(conv_p_ac_max[cv] * baseMVA, digits = 2)) MW")
             header = txt("Hour"; width = 6) * txt("Schedule (fs)")
             for w in W
-                header *= txt("Actual $w")
+                header *= txt("Actual $(wl(w))")
             end
             println(io, header)
             println(io, "-"^length(header))
@@ -327,6 +355,8 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "RoCoF AND FREQUENCY NADIR, $(areas[a].name)")
+            figline(io, "RoCoF of the worst contingency of each event type", "rocof_worst_contingency")
+            figline(io, "Frequency nadir deviation of the worst contingency of each event type", "nadir_worst_contingency")
             println(io, "Limits: RoCoF = $(fm.rocof_lim[a]) Hz/s, nadir deviation = $(fm.deltaf_lim[a]) Hz")
             println(io, "Worst = largest value over the contingencies k of that type; k = element that causes it;")
             println(io, "Ploss and H are the power lost [MW] and the inertia left [MW·s] for that same k.")
@@ -342,8 +372,8 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
                 header = txt("Hour"; width = 6)
                 for w in W
-                    header *= txt("RoCoF $w") * txt("k"; width = 6) * txt("Ploss") * txt("H") *
-                              txt("Δf $w")    * txt("k"; width = 6)
+                    header *= txt("RoCoF $(wl(w))") * txt("k"; width = 6) * txt("Ploss") * txt("H") *
+                              txt("Δf $(wl(w))")    * txt("k"; width = 6)
                 end
                 println(io, header)
                 println(io, "-"^length(header))
@@ -369,6 +399,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         for a in (1, 2)
             println(io, "="^100)
             println(io, "LARGEST CONTINGENCY PER EVENT TYPE AND RESERVE DEPLOYED TO FACE IT, $(areas[a].name)   [MW]")
+            figline(io, "Largest contingency per event type and reserve deployed to face it, $(areas[a].name)", "largest_contingency_reserve_area$(a)")
             println(io, "k = element with the largest power loss of that type; reserves are those deployed for that same k.")
             println(io, "="^100)
 
@@ -381,7 +412,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
                 end
                 for w in W
                     println(io)
-                    println(io, "  Wind scenario: $w")
+                    println(io, "  Realization: $w")
                     header = txt("Hour"; width = 6) * txt("k"; width = 6) * txt("Power lost") * txt("Generators") *
                              txt("Batteries") * txt("Electrolyzers") * txt("HVDC") * txt("Total reserve")
                     println(io, header)
@@ -402,9 +433,9 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         # ========================================================
         sr = compute_system_results(m)
         DA = sr.DA
-        stage_name(st) = st == DA ? "Day-ahead" : "Actual $st"
+        stage_name(st) = st == DA ? "Day-ahead" : "Actual $(wl(st))"
 
-        # Table with one column per stage (day-ahead + each wind scenario). d is a Dict((t, stage) => value).
+        # Table with one column per stage (day-ahead + each realization). d is a Dict((t, stage) => value).
         function write_stage_table(io, title, d)
             println(io)
             println(io, title)
@@ -419,6 +450,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 9. LOAD SHEDDING ----------------
         section("LOAD SHEDDING   [MW]")
+        figline(io, "Load shedding", "load_shedding")
         for a in (1, 2)
             write_stage_table(io, areas[a].name, sr.areas[a][:load_shed])
         end
@@ -426,6 +458,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 10. RENEWABLE CURTAILMENT ----------------
         section("RENEWABLE CURTAILMENT   [MW]   (curtailment = available - produced; day-ahead uses the forecast)")
+        figline(io, "Renewable curtailment (available minus produced)", "renewable_curtailment")
         for a in (1, 2), (tech, av, pr, cu) in [("Wind", :wind_avail, :wind_prod, :wind_curt),
                                                  ("Solar (utility scale)", :solar_avail, :solar_prod, :solar_curt)]
             D = sr.areas[a]
@@ -433,7 +466,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
             println(io, "$tech, $(areas[a].name)")
             header = txt("Hour"; width = 6)
             for st in sr.stages
-                header *= txt("Avail. $(st == DA ? "DA" : st)") * txt("Prod. $(st == DA ? "DA" : st)") * txt("Curt. $(st == DA ? "DA" : st)")
+                header *= txt("Avail. $(st == DA ? "DA" : wl(st))") * txt("Prod. $(st == DA ? "DA" : wl(st))") * txt("Curt. $(st == DA ? "DA" : wl(st))")
             end
             println(io, header)
             println(io, "-"^length(header))
@@ -449,6 +482,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 11. GENERATION BY TECHNOLOGY ----------------
         section("GENERATION BY TECHNOLOGY   [MW]")
+        for a in (1, 2); figline(io, "Generation by technology, $(areas[a].name)", "generation_by_technology_area$(a)"); end
         for a in (1, 2)
             gt   = sr.areas[a][:gen_tech]
             used = [tech for tech in sr.techs if any(gt[tech][(t, st)] > 1e-6 for t in T, st in sr.stages)]
@@ -468,6 +502,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 12. TOTAL PROCURED INERTIA ----------------
         section("TOTAL PROCURED INERTIA   [MW·s]   (committed synchronous units, first stage)")
+        figline(io, "Total procured inertia (first stage commitment)", "procured_inertia")
         header = txt("Hour"; width = 6) * txt(areas[1].name; width = 20) * txt(areas[2].name; width = 20)
         println(io, header)
         println(io, "-"^length(header))
@@ -478,13 +513,14 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 13. HVDC FLOW AND HVDC RESERVE ----------------
         section("HVDC FLOW AND HVDC RESERVE PER CONVERTER   [MW]   (flow: + = injection into the area; reserve: worst contingency)")
+        figline(io, "HVDC flow and HVDC reserve on top of it", "hvdc_flow_and_reserve")
         for cv in vcat(sortkeys(CVa[1]), sortkeys(CVa[2]))
             c = sr.converters[cv]
             println(io)
             println(io, "Converter $cv, $(areas[c.area].name)")
             header = txt("Hour"; width = 6) * txt("Flow DA")
             for w in W
-                header *= txt("Flow $w") * txt("Reserve $w") * txt("Fl+res $w")
+                header *= txt("Flow $(wl(w))") * txt("Reserve $(wl(w))") * txt("Fl+res $(wl(w))")
             end
             println(io, header)
             println(io, "-"^length(header))
@@ -500,6 +536,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 14. SYSTEM DEMAND ----------------
         section("SYSTEM DEMAND   [MW]   (net demand = demand - rooftop solar + electrolyzers incl. compressors + battery charging)")
+        for a in (1, 2); figline(io, "System demand, $(areas[a].name)", "system_demand_area$(a)"); end
         for a in (1, 2)
             D = sr.areas[a]
             for st in sr.stages
@@ -510,8 +547,8 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
                 println(io, header)
                 println(io, "-"^length(header))
                 for t in T
-                    println(io, txt(t; width = 6) * num(D[:demand_base][t]) * num(D[:rooftop][t]) *
-                                num(D[:demand_base][t] - D[:rooftop][t]) * num(D[:elec_cons][(t, st)]) *
+                    println(io, txt(t; width = 6) * num(D[:demand_base][t]) * num(D[:rooftop_ts][(t, st)]) *
+                                num(D[:demand_base][t] - D[:rooftop_ts][(t, st)]) * num(D[:elec_cons][(t, st)]) *
                                 num(D[:batt_charge][(t, st)]) * num(D[:net_demand][(t, st)]) *
                                 num(D[:batt_discharge][(t, st)]) * num(D[:pump_charge][(t, st)]))
                 end
@@ -521,6 +558,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 15. BATTERIES ----------------
         section("BATTERIES   (power in MW, energy in MWh)")
+        figline(io, "Batteries: power and stored energy", "batteries")
         for b in vcat(sortkeys(areas[1].S), sortkeys(areas[2].S))
             bb = sr.batteries[b]
             write_stage_table(io, "Battery $b, $(areas[bb.area].name): charging power [MW]", bb.charge)
@@ -531,6 +569,8 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 16. ELECTROLYZERS: HYDROGEN ----------------
         section("ELECTROLYZERS   (hydrogen flows in kg/h, stored hydrogen in kg, power in MW; status: 1 = on, 0.5 = standby, 0 = off)")
+        figline(io, "Electrolyzers: hydrogen flows and storage", "electrolyzers_hydrogen")
+        figline(io, "Electrolyzer status: day-ahead plan and actual status in each realization", "electrolyzers_status")
         for e in vcat(sortkeys(areas[1].E), sortkeys(areas[2].E))
             ee = sr.electrolyzers[e]
             nm = "Electrolyzer $e, $(areas[ee.area].name)"
@@ -545,9 +585,39 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         end
         println(io)
 
+        # ---------------- 16b. ELECTROLYZERS: PROCURED RESERVE AND MAXIMUM RESERVE (figure 20) ----------------
+        section("ELECTROLYZERS: PROCURED RESERVE AND MAXIMUM RESERVE   [MW]   (maximum reserve = actual consumption - minimum consumption)")
+        figline(io, "Electrolyzers: power consumed and procured reserve", "electrolyzers_power_and_reserve")
+        println(io, "The procured reserve (first stage) must be deliverable in every realization: procured <= maximum reserve of each")
+        println(io, "realization. The minimum consumption uses the actual (second-stage) status of each realization. Min. max res. =")
+        println(io, "smallest maximum reserve over the realizations (upper limit of the procured reserve).")
+        for a in (1, 2), e in sortkeys(areas[a].E)
+            ee = sr.electrolyzers[e]
+            println(io)
+            println(io, "Electrolyzer $e, $(areas[a].name)")
+            header = txt("Hour"; width = 6) * txt("Procured")
+            for w in W
+                header *= txt("Cons. $(wl(w))") * txt("Min. $(wl(w))") * txt("Max res. $(wl(w))")
+            end
+            header *= txt("Min. max res.")
+            println(io, header)
+            println(io, "-"^length(header))
+            for t in T
+                maxres = [ee.power[(t, w)] - ee.min_power[(t, w)] for w in W]      # maximum reserve of each realization
+                row = txt(t; width = 6) * num(r_proc_e[a][e, t])
+                for (i, w) in enumerate(W)
+                    row *= num(ee.power[(t, w)]) * num(ee.min_power[(t, w)]) * num(maxres[i])
+                end
+                row *= num(minimum(maxres))
+                println(io, row)
+            end
+        end
+        println(io)
+
         # ---------------- 17. RESERVE GAPS IN THE WIND-FARM CONTINGENCY ----------------
         rgd = compute_reserve_gaps(m)
         section("RESERVE GAPS WHEN THE WIND FARM TRIPS   [MW]")
+        for a in (1, 2); figline(io, "Reserve gaps when the wind farm trips, $(areas[a].name)", "reserve_gaps_wind_contingency_area$(a)"); end
         println(io, "Deployed = reserve delivered when the wind farm trips; Unused = procured but not used in that contingency")
         println(io, "(margin A); Extra = reserve that could still be procured at that operating point (margin B).")
         println(io, "HVDC has no procured reserve: its Extra is the converter headroom (its delivery may be limited by other constraints).")
@@ -582,6 +652,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
             (fsc in W && fa in (1, 2)) || continue
             dvp = deployed_vs_procured(m, fm, fa, fsc)
             section("RESERVE DEPLOYED FOR EACH IMBALANCE AND RESERVE PROCURED, $(uppercase(areas[fa].name)), $fsc   [MW]")
+            figline(io, "Reserve deployed for each imbalance and reserve procured, $(areas[fa].name), $fsc", "deployed_vs_procured_area$(fa)_$(fsc)")
             println(io, "For each imbalance, the largest contingency of each hour (k = tripped element). Procured = first-stage reserve")
             println(io, "of the area. HVDC reserve is not procured: 'HVDC max' is the maximum HVDC reserve the link could deliver into")
             println(io, "the area (converter headroom above the actual flow); the HVDC reserve actually delivered can be smaller.")
@@ -613,13 +684,14 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
             println(io)
         end
 
-        # ---------------- 19. COST BREAKDOWN FOR EACH WIND REALIZATION ----------------
+        # ---------------- 19. COST BREAKDOWN FOR EACH WIND-SOLAR REALIZATION ----------------
         cb = compute_cost_breakdown(m)
-        section("COST OF THE OBJECTIVE FOR EACH WIND REALIZATION   [same units as the objective]")
+        section("COST OF THE OBJECTIVE FOR EACH WIND-SOLAR REALIZATION   [same units as the objective]")
+        println(io, "Figure: none (cost table only)")
         println(io, "Total cost of realization w = first-stage cost C_I (same for every w) + second-stage cost C_II,w.")
         println(io, "Objective of the model = C_I + sigma = C_I + max_w C_II,w (worst realization).")
         cw = 54
-        header = rpad("Component", cw) * join(txt(w; width = 18) for w in cb.W)
+        header = rpad("Component", cw) * join(txt(wl(w); width = 18) for w in cb.W)
         println(io)
         println(io, header)
         println(io, "-"^length(header))
@@ -669,8 +741,12 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         # ---------------- 20. RESERVE DEPLOYED IN EVERY CONTINGENCY LEAF VS ITS CEILING ----------------
         lr = compute_leaf_reserves(m)
         section("RESERVE DEPLOYED IN EVERY CONTINGENCY LEAF VS ITS CEILING   [MW]")
+        for a in (1, 2)
+            figline(io, "Reserve deployed in every contingency leaf relative to its ceiling, $(areas[a].name)", "leaf_reserve_heatmap_area$(a)")
+            figline(io, "Reserve deployed in every leaf and ceiling per provider, $(areas[a].name)", "leaf_reserve_ceiling_area$(a)")
+        end
         println(io, "Ceiling = procured reserve r_proc for generators, batteries and electrolyzers (r_proc >= deployed reserve in every")
-        println(io, "leaf); converter headroom of the leaf's wind scenario for HVDC (not procured). The leaf at the ceiling sizes the")
+        println(io, "leaf); converter headroom of the leaf's realization for HVDC (not procured). The leaf at the ceiling sizes the")
         println(io, "procured reserve of that provider. Proc. cap = largest reserve that could have been procured (data limit or headroom,")
         println(io, "minimum over the scenarios); procured = proc. cap means the procurement itself is at its limit.")
         println(io, "Leaf labels: G = generator k trips, C = converter k trips, SG / SC = generator / converter k of the other area")
@@ -704,9 +780,18 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
             for (h, t) in enumerate(T)
                 println(io, txt(t; width = 6) * join(num(u.deployed[h, l]; width = 10) for l in eachindex(u.leaves)))
             end
+            # ratio deployed / ceiling of every leaf (figure 21): 1 = at the ceiling, Inf = reserve deployed with zero ceiling
+            ratio_txt(x) = isfinite(x) ? lpad(string(round(clean(x), digits = 3)), 10) : lpad("Inf", 10)
+            println(io)
+            println(io, "  Deployed / ceiling in every leaf (1 = at the ceiling; Inf = reserve deployed with zero ceiling)")
+            println(io, header)
+            println(io, "-"^length(header))
+            for (h, t) in enumerate(T)
+                println(io, txt(t; width = 6) * join(ratio_txt(u.ratio[h, l]) for l in eachindex(u.leaves)))
+            end
             if hvdc
                 println(io)
-                println(io, "  Ceiling of every leaf (converter headroom in the leaf's wind scenario)")
+                println(io, "  Ceiling of every leaf (converter headroom in the leaf's realization)")
                 println(io, header)
                 println(io, "-"^length(header))
                 for (h, t) in enumerate(T)
@@ -718,6 +803,7 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
 
         # ---------------- 21. SOLVER RESULTS ----------------
         section("SOLVER RESULTS   (phase 1 = robust model; post-processing = Version 1 or Version 2 of expost_costs!)")
+        println(io, "Figure: none (solver summary only)")
         p1 = get(m.ext, :phase1, nothing)
         pp = get(m.ext, :postprocess, nothing)
         fmt(x) = x isa Number ? (isfinite(x) ? string(round(x, digits = 2)) : "n/a") : string(x)
@@ -742,12 +828,12 @@ function printparameters_robust!(m::Model; output_file::String = "generation_and
         println(io)
     end
 
-    println("Generation and reserve results written to: ", abspath(output_file))
+    println("Generation and reserve results written to: ", abspath(output_path))
     cb = compute_cost_breakdown(m)
-    println("\n===== COST OF THE OBJECTIVE FOR EACH WIND REALIZATION =====")
+    println("\n===== COST OF THE OBJECTIVE FOR EACH WIND-SOLAR REALIZATION =====")
     for w in cb.W
         g = cb.groups[w]
-        println(rpad(string(w), 12), " total = ", round(cb.total[w], digits = 2),
+        println(rpad(string(w), 22), " total = ", round(cb.total[w], digits = 2),
                 "   (first stage = ", round(cb.C_I, digits = 2), ", second stage = ", round(cb.C_II[w], digits = 2), ")",
                 "   generation = ", round(g.generation, digits = 2), ", hydrogen = ", round(g.hydrogen, digits = 2),
                 ", reserve = ", round(g.reserve, digits = 2), ", load shedding = ", round(g.load_shed, digits = 2))

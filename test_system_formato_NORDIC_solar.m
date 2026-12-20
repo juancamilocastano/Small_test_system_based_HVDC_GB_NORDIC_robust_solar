@@ -23,7 +23,9 @@
 %   - G1-G6 are thermal units (type 4 = gas). MaxFRdeliverable = 10% of Pmax.
 %   - The two rows of the former mpc.wind are now generators G7-G8 (type 8 = wind)
 %     in mpc.gen, mpc.gencost and mpc.genextra. mpc.wind has been removed.
-%   - mpc.solar_roof added with 0 MW in both areas.
+%   - Dispatchable solar generators G9-G10 (type 7) and rooftop solar are included with 0 MW in both areas.
+%     To activate them (e.g. 10 % dispatchable solar and 6 % rooftop of the total installed capacity per area,
+%     total = (thermal + wind) / 0.84), use: G9 = 38.10 MW, G10 = 30.15 MW, rooftop = 22.86 MW (area 1) and 18.09 MW (area 2).
 %   - Generator status set to 1 (it was 0 for all units in the original file).
 %
 
@@ -53,6 +55,7 @@ mpc.bus = [
 %	bus	   Pg	  Qg		Qmax		 Qmin	  Vg	   mBase	status		Pmax	  Pmin	 Pc1	 Pc2   Qc1min	Qc1max    Qc2min	Qc2max	ramp_agc	    ramp_10	      ramp_30	  ramp_q	   apf         alpha
 % Rows 1-6: thermal units G1-G6.
 % Rows 7-8: wind units G7-G8 (former mpc.wind), Pmin = 0, as in the NORDIC_GB wind fleet.
+% Rows 9-10: dispatchable (utility-scale) solar units G9-G10, Pmin = 0, Pmax = 0 (solar switched off).
 mpc.gen = [
 	1	0	0	0	0	0	100	1	120.0	12.0	0	0	0	0	0	0	0	0	0	0	0	0;   % G1 thermal
 	1	0	0	0	0	0	100	1	 50.0	 5.0	0	0	0	0	0	0	0	0	0	0	0	0;   % G2 thermal
@@ -62,6 +65,8 @@ mpc.gen = [
 	2	0	0	0	0	0	100	1	 50.0	 5.0	0	0	0	0	0	0	0	0	0	0	0	0;   % G6 thermal
 	1	0	0	0	0	0	100	1	100.0	 0	0	0	0	0	0	0	0	0	0	0	0	0;   % G7 wind (area 1)
 	2	0	0	0	0	0	100	1	 33.3	 0	0	0	0	0	0	0	0	0	0	0	0	0;   % G8 wind (area 2)
+	1	0	0	0	0	0	100	1	  0.0	 0	0	0	0	0	0	0	0	0	0	0	0	0;   % G9 solar (area 1)
+	2	0	0	0	0	0	100	1	  0.0	 0	0	0	0	0	0	0	0	0	0	0	0	0;   % G10 solar (area 2)
 ];
 
 
@@ -103,6 +108,7 @@ mpc.branchdc = [
 % 1-model  2-startup  3-shutdown  4-n   5-c1($/MWh)  6-c0
 % Linear cost model: Cost = c1*P + c0. All rows use n=2, so only 2 coefficients (c1, c0) are given.
 % Rows 7-8: wind units (zero generation cost, no startup cost).
+% Rows 9-10: solar units (zero generation cost, no startup cost).
 mpc.gencost = [
     2        5            0         2     20       0;   % G1 thermal
     2        5            0         2     35       0;   % G2 thermal
@@ -112,6 +118,8 @@ mpc.gencost = [
     2        5            0         2      1       0;   % G6 thermal
     2        0            0         2      0       0;   % G7 wind
     2        0            0         2      0       0;   % G8 wind
+    2        0            0         2      0       0;   % G9 solar
+    2        0            0         2      0       0;   % G10 solar
 ];
 
 %% Unified extra operational data with technology type
@@ -131,6 +139,7 @@ mpc.gencost = [
 % Rows 1-6: thermal units (type 4), MaxFRdeliverable = 10% of Pmax.
 % Rows 7-8: wind units (type 8), same non-dispatchable characteristics as the NORDIC_GB wind fleet
 % (DT=0.03 s, no ramp limits, no MUT/MDT, no reserve).
+% Rows 9-10: solar units (type 7), same characteristics as the wind units (DT=0.03 s, no inertia, no ramp limits, no MUT/MDT, no reserve).
 mpc.genextra = [
 %   bus  DT     IC     up    down  MUT  MDT  rcost  MaxFR  Ppump  Stor  type  npump  ngen  Emin  Eini  Eend  area
     1    15     40.02  720   720   4    4    4.01   12.0   0      0     4     0      0     0     0     0     1;   % G1
@@ -141,6 +150,8 @@ mpc.genextra = [
     2    15     40.02  720   720   4    4    4.01    5.0   0      0     4     0      0     0     0     0     2;   % G6
     1    0.03   0      100   100     0    0    0       0     0      0     8     0      0     0     0     0     1;   % G7 wind
     2    0.03   0      33.3  33.3     0    0    0       0     0      0     8     0      0     0     0     0     2;   % G8 wind
+    1    0.03   0      0     0        0    0    0       0     0      0     7     0      0     0     0     0     1;   % G9 solar
+    2    0.03   0      0     0        0    0    0       0     0      0     7     0      0     0     0     0     2;   % G10 solar
 ];
 
 
