@@ -5845,7 +5845,7 @@ SOLVER RESULTS   (phase 1 = robust model; post-processing = Version 1 or Version
 Figure: none (solver summary only)
 Solve                                                           Status         Objective             Bound      Rel. gap    Time [s]
 ------------------------------------------------------------------------------------------------------------------------------------
-Phase 1 (robust model, min C_I + sigma)                        OPTIMAL       2.4229673e6       2.4228821e6       3.52e-5        3.15
+Phase 1 (robust model, min C_I + sigma)                        OPTIMAL       2.4229673e6       2.4228821e6       3.52e-5        6.74
 Post-processing                                   not available (not stored in m.ext)
 
 Worst-case cost of phase 1: z* = C_I + sigma = 2.4229673e6

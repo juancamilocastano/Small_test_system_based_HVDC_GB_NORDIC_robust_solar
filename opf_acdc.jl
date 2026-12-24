@@ -16,7 +16,8 @@ gurobi = optimizer_with_attributes(Gurobi.Optimizer)
 ##### Step 1: Import the grid data and initialize the JuMP model
 # Select the MATPOWER case file
 path = pwd()
-case_file = joinpath(path,"test_system_formato_NORDIC_solar.m")
+# case_file = joinpath(path,"test_system_formato_NORDIC_solar.m")
+case_file = joinpath(path,"test_system_NORDIC_GB_HVDC.m")
 
 
 # For convenience, use the parser of Powermodels to convert the MATPOWER format file to a Julia dictionary
